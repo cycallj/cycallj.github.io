@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>文字沙漏</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Ma+Shan+Zheng&display=swap" rel="stylesheet">
+<script type="importmap">
+{
+  "imports": {
+    "pretext": "https://cdn.jsdelivr.net/npm/pretext@latest/dist/pretext.esm.js"
+  }
+}
+</script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #0d0a07; overflow: hidden; touch-action: none; }
+canvas { display: block; }
+#hint {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+  color: rgba(210,180,120,0.45); font-size: 12px;
+  font-family: 'Ma Shan Zheng', serif; letter-spacing: 0.15em;
+  pointer-events: none; text-align: center;
+  text-shadow: 0 0 12px rgba(210,180,80,0.3);
+}
+#toggle-btn {
+  position: fixed; bottom: 20px; right: 20px;
+  width: 40px; height: 40px; border-radius: 50%;
+  background: rgba(30,22,8,0.85);
+  border: 1.5px solid rgba(210,175,90,0.6);
+  color: rgba(240,200,100,0.9); font-size: 18px;
+  cursor: pointer; display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 0 12px rgba(210,170,60,0.25);
+  transition: background 0.2s, box-shadow 0.2s;
+  z-index: 10;
+}
+#toggle-btn:hover { background: rgba(60,44,12,0.9); box-shadow: 0 0 18px rgba(210,170,60,0.45); }
+#edit-panel {
+  position: fixed; bottom: 70px; right: 20px;
+  background: rgba(18,13,4,0.92);
+  border: 1px solid rgba(210,175,90,0.45);
+  border-radius: 10px; padding: 12px;
+  display: none; flex-direction: column; gap: 8px;
+  box-shadow: 0 4px 24px rgba(0,0,0,0.6);
+  z-index: 10; width: min(320px, calc(100vw - 40px));
+}
+#edit-panel textarea {
+  background: rgba(255,240,180,0.05);
+  border: 1px solid rgba(210,175,90,0.3);
+  border-radius: 6px; color: rgba(240,210,130,0.9);
+  font-family: 'Ma Shan Zheng', serif; font-size: 15px;
+  padding: 8px; resize: vertical; min-height: 80px;
+  outline: none; line-height: 1.6;
+}
+#edit-panel textarea:focus { border-color: rgba(210,175,90,0.7); }
+#edit-panel button {
+  align-self: flex-end;
+  background: rgba(180,135,40,0.2);
+  border: 1px solid rgba(210,175,90,0.5);
+  border-radius: 6px; color: rgba(240,210,100,0.9);
+  font-family: 'Ma Shan Zheng', serif; font-size: 14px;
+  padding: 5px 16px; cursor: pointer; letter-spacing: 0.1em;
+  transition: background 0.15s;
+}
+#edit-panel button:hover { background: rgba(180,135,40,0.4); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">点击启用重力感应 · 移动鼠标控制重力</div>
+<button id="toggle-btn" title="编辑文字">✏</button>
+<div id="edit-panel">
+  <textarea id="text-input" placeholder="输入文字…"></textarea>
+  <button id="apply-btn">应用</button>
+</div>
+<script type="module">
+// ── pretext ───────────────────────────────────────────────────────
+let prepareWithSegments, measureNaturalWidth;
+try {
+  const mod = await import('pretext');
+  prepareWithSegments = mod.prepareWithSegments;
+  measureNaturalWidth = mod.measureNaturalWidth;
+} catch(e) { prepareWithSegments = null; }
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const FONT_SIZE = 16;
+const FONT = `${FONT_SIZE}px 'Ma Shan Zheng', serif`;
+
+function measureChar(ch) {
+  if (prepareWithSegments && measureNaturalWidth) {
+    try { return measureNaturalWidth(prepareWithSegments(ch, FONT)); } catch(e) {}
+  }
+  ctx.font = FONT;
+  return ctx.measureText(ch).width;
+}
+
+// ── 沙漏形状 ─────────────────────────────────────────────────────
+class HourglassShape {
+  constructor(cx, cy, H, topHalf, neckHalf) {
+    Object.assign(this, { cx, cy, H, topHalf, neckHalf });
+  }
+  _ss(t) { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); }
+  halfWidth(y) {
+    const t = this._ss(Math.abs(y - this.cy) / (this.H / 2));
+    return this.neckHalf + (this.topHalf - this.neckHalf) * t;
+  }
+  getBounds(y) {
+    const hw = this.halfWidth(y);
+    return { left: this.cx - hw, right: this.cx + hw };
+  }
+
+  // 构建完整轮廓路径（顺时针闭合）
+  _buildPath(steps = 160) {
+    const { cx, cy, H } = this;
+    const pts = [];
+    // 左边 top→bottom
+    for (let i = 0; i <= steps; i++) {
+      const y = cy - H / 2 + H * i / steps;
+      pts.push([cx - this.halfWidth(y), y]);
+    }
+    // 右边 bottom→top
+    for (let i = steps; i >= 0; i--) {
+      const y = cy - H / 2 + H * i / steps;
+      pts.push([cx + this.halfWidth(y), y]);
+    }
+    return pts;
+  }
+
+  draw(ctx) {
+    const { cx, cy, H, topHalf, neckHalf } = this;
+    const pts = this._buildPath();
+
+    // ── 玻璃填充（渐变）
+    const grad = ctx.createLinearGradient(cx - topHalf, 0, cx + topHalf, 0);
+    grad.addColorStop(0,    'rgba(255,220,140,0.04)');
+    grad.addColorStop(0.25, 'rgba(255,240,180,0.10)');
+    grad.addColorStop(0.5,  'rgba(255,255,220,0.06)');
+    grad.addColorStop(0.75, 'rgba(255,240,180,0.10)');
+    grad.addColorStop(1,    'rgba(255,220,140,0.04)');
+
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // ── 内部高光（左侧竖向光带）
+    const hlGrad = ctx.createLinearGradient(cx - topHalf, 0, cx - topHalf * 0.4, 0);
+    hlGrad.addColorStop(0, 'rgba(255,255,220,0.0)');
+    hlGrad.addColorStop(0.4, 'rgba(255,255,220,0.07)');
+    hlGrad.addColorStop(1, 'rgba(255,255,220,0.0)');
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+    ctx.closePath();
+    ctx.fillStyle = hlGrad;
+    ctx.fill();
+
+    // ── 外框描边（双层：外发光 + 细线）
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+    ctx.closePath();
+    ctx.shadowColor = 'rgba(210,170,80,0.55)';
+    ctx.shadowBlur = 18;
+    ctx.strokeStyle = 'rgba(210,175,90,0.75)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 内侧细线
+    ctx.beginPath();
+    pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(255,240,160,0.18)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // ── 顶底横梁（厚实木框感）
+    this._drawBeam(ctx, cy - H / 2, topHalf);
+    this._drawBeam(ctx, cy + H / 2, topHalf);
+
+    // ── 颈部高光点
+    ctx.beginPath();
+    ctx.arc(cx, cy, neckHalf * 0.35, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,240,180,0.12)';
+    ctx.fill();
+  }
+
+  _drawBeam(ctx, y, hw) {
+    const bh = 10; // beam height
+    const grad = ctx.createLinearGradient(0, y - bh, 0, y + bh);
+    grad.addColorStop(0,   'rgba(160,120,50,0.9)');
+    grad.addColorStop(0.3, 'rgba(220,175,80,0.95)');
+    grad.addColorStop(0.6, 'rgba(180,135,55,0.9)');
+    grad.addColorStop(1,   'rgba(100,70,25,0.85)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.roundRect(this.cx - hw - 6, y - bh / 2, (hw + 6) * 2, bh, 3);
+    ctx.fill();
+    // beam highlight
+    ctx.fillStyle = 'rgba(255,240,160,0.25)';
+    ctx.beginPath();
+    ctx.roundRect(this.cx - hw - 4, y - bh / 2 + 1, (hw + 4) * 2, 2, 1);
+    ctx.fill();
+    // beam shadow
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = 'rgba(0,0,0,0)'; // trigger shadow on existing shape
+    ctx.beginPath();
+    ctx.roundRect(this.cx - hw - 6, y - bh / 2, (hw + 6) * 2, bh, 3);
+    ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  }
+}
+
+// ── 空间分格 ──────────────────────────────────────────────────────
+class SpatialGrid {
+  constructor(cellSize) { this.cellSize = cellSize; this.cells = new Map(); }
+  _k(x, y) { return `${Math.floor(x/this.cellSize)},${Math.floor(y/this.cellSize)}`; }
+  insert(p) {
+    const k = this._k(p.x, p.y);
+    if (!this.cells.has(k)) this.cells.set(k, []);
+    this.cells.get(k).push(p);
+  }
+  neighbors(p) {
+    const cx = Math.floor(p.x/this.cellSize), cy = Math.floor(p.y/this.cellSize);
+    const r = [];
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++) {
+        const a = this.cells.get(`${cx+dx},${cy+dy}`);
+        if (a) r.push(...a);
+      }
+    return r;
+  }
+}
+
+// ── 粒子 ──────────────────────────────────────────────────────────
+const TEXT = '春花秋月何时了，往事知多少。小楼昨夜又东风，故国不堪回首月明中。雕栏玉砌应犹在，只是朱颜改。问君能有几多愁，恰似一江春水向东流。';
+let TEXT_CURRENT = TEXT;
+const COLORS = ['#f5d080','#edb84a','#fce8a0','#d4a840','#ffe4b0','#f0c060','#c8963a'];
+
+let particles = [];
+
+function initParticles(shape) {
+  particles = [];
+  const chars = [...TEXT_CURRENT];
+  for (const ch of chars) {
+    const w = measureChar(ch);
+    const r = Math.max(w * 0.6, 9);
+    let x, y, tries = 0;
+    do {
+      y = shape.cy - shape.H / 2 + r * 2 + Math.random() * (shape.H / 2 - r * 4);
+      const b = shape.getBounds(y);
+      const span = b.right - b.left - r * 2;
+      if (span > 0) x = b.left + r + Math.random() * span;
+      else x = shape.cx;
+      tries++;
+    } while (tries < 80);
+    particles.push({
+      ch, x, y, vx: (Math.random()-0.5)*30, vy: (Math.random()-0.5)*30,
+      radius: r, charWidth: w,
+      color: COLORS[Math.floor(Math.random() * COLORS.length)],
+      alpha: 0.85 + Math.random() * 0.15
+    });
+  }
+}
+
+// ── 物理 ──────────────────────────────────────────────────────────
+function update(dt, gx, gy, shape) {
+  let maxR = 9;
+  for (const p of particles) if (p.radius > maxR) maxR = p.radius;
+  const grid = new SpatialGrid(maxR * 2.2);
+
+  for (const p of particles) {
+    p.vx += gx * dt;
+    p.vy += gy * dt;
+    p.vx *= 0.985;
+    p.vy *= 0.985;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+
+    const top = shape.cy - shape.H / 2 + p.radius;
+    const bot = shape.cy + shape.H / 2 - p.radius;
+    if (p.y < top) { p.y = top; p.vy = Math.abs(p.vy) * 0.25; }
+    if (p.y > bot) { p.y = bot; p.vy = -Math.abs(p.vy) * 0.25; }
+
+    const b = shape.getBounds(p.y);
+    const ll = b.left + p.radius, lr = b.right - p.radius;
+    if (ll > lr) { p.x = shape.cx; p.vx *= -0.2; }
+    else {
+      if (p.x < ll) { p.x = ll; p.vx = Math.abs(p.vx) * 0.25; }
+      if (p.x > lr) { p.x = lr; p.vx = -Math.abs(p.vx) * 0.25; }
+    }
+    grid.insert(p);
+  }
+
+  for (const p of particles) {
+    for (const q of grid.neighbors(p)) {
+      if (q === p) continue;
+      const dx = q.x - p.x, dy = q.y - p.y;
+      const d2 = dx*dx + dy*dy;
+      const md = p.radius + q.radius;
+      if (d2 < md * md && d2 > 0.0001) {
+        const dist = Math.sqrt(d2);
+        const nx = dx/dist, ny = dy/dist;
+        const ov = (md - dist) / 2;
+        p.x -= nx*ov; p.y -= ny*ov;
+        q.x += nx*ov; q.y += ny*ov;
+        const dv = (p.vx-q.vx)*nx + (p.vy-q.vy)*ny;
+        if (dv > 0) {
+          const imp = dv * 0.45;
+          p.vx -= imp*nx; p.vy -= imp*ny;
+          q.vx += imp*nx; q.vy += imp*ny;
+        }
+      }
+    }
+  }
+}
+
+// ── 渲染 ──────────────────────────────────────────────────────────
+function render(shape) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // 背景暗纹
+  const bgGrad = ctx.createRadialGradient(
+    canvas.width/2, canvas.height/2, 0,
+    canvas.width/2, canvas.height/2, Math.max(canvas.width, canvas.height)*0.7
+  );
+  bgGrad.addColorStop(0, '#1a1408');
+  bgGrad.addColorStop(1, '#0d0a07');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  shape.draw(ctx);
+
+  ctx.font = FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const p of particles) {
+    ctx.globalAlpha = p.alpha;
+    // 文字发光
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.ch, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.shadowBlur = 0;
+}
+
+// ── 重力 ──────────────────────────────────────────────────────────
+let gx = 0, gy = 980;
+const G = 980;
+
+canvas.addEventListener('mousemove', e => {
+  const cx = canvas.width/2, cy = canvas.height/2;
+  const dx = e.clientX - cx, dy = e.clientY - cy;
+  const len = Math.sqrt(dx*dx + dy*dy) || 1;
+  gx = dx/len * G; gy = dy/len * G;
+});
+
+function setupOrientation() {
+  window.addEventListener('deviceorientation', e => {
+    gx = ((e.gamma||0) / 90) * G;
+    gy = ((e.beta||0)  / 90) * G;
+  });
+}
+
+// 编辑面板
+const editPanel = document.getElementById('edit-panel');
+const textInput = document.getElementById('text-input');
+const toggleBtn = document.getElementById('toggle-btn');
+textInput.value = TEXT;
+
+toggleBtn.addEventListener('click', e => {
+  e.stopPropagation();
+  const open = editPanel.style.display === 'flex';
+  editPanel.style.display = open ? 'none' : 'flex';
+});
+
+document.getElementById('apply-btn').addEventListener('click', e => {
+  e.stopPropagation();
+  const val = textInput.value.trim();
+  if (val) { TEXT_CURRENT = val; initParticles(shape); }
+  editPanel.style.display = 'none';
+});
+
+document.addEventListener('click', async (e) => {
+  // 关闭面板（点击外部）
+  if (!editPanel.contains(e.target) && e.target !== toggleBtn) {
+    editPanel.style.display = 'none';
+  }
+  // 重力感应权限（仅首次）
+  if (!orientationSetup) {
+    orientationSetup = true;
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        if (await DeviceOrientationEvent.requestPermission() === 'granted') setupOrientation();
+      } catch(e) {}
+    } else { setupOrientation(); }
+    document.getElementById('hint').style.display = 'none';
+  }
+});
+let orientationSetup = false;
+
+// ── 主循环 ────────────────────────────────────────────────────────
+let shape;
+function init() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  const cx = canvas.width/2, cy = canvas.height/2;
+  const H = Math.min(canvas.height * 0.82, 620);
+  const topHalf = Math.min(canvas.width * 0.32, 155);
+  const neckHalf = Math.max(topHalf * 0.13, 20);
+  shape = new HourglassShape(cx, cy, H, topHalf, neckHalf);
+  initParticles(shape);
+}
+window.addEventListener('resize', init);
+init();
+
+let last = 0;
+function loop(ts) {
+  const dt = Math.min((ts - last) / 1000, 0.05);
+  last = ts;
+  if (dt > 0) update(dt, gx, gy, shape);
+  render(shape);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(ts => { last = ts; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
